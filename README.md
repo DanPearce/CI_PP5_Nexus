@@ -742,7 +742,10 @@ The project was tested and viewed on the following browsers with no errors:
 
 ## Deployment
 
-> **Hosting update (November 2026):** the live site no longer runs on Heroku. It is now self-hosted on my own server (Docker containers behind Caddy, with PostgreSQL where needed). The Heroku steps below describe the original deployment and are kept as a record.
+### Live site
+
+The live site is at <https://nexus.danielpearce.co.uk/> (it uses the API at <https://nexus-api.danielpearce.co.uk/>). The pages are checked automatically on every change.
+
 Nexus has been deployed using [Heroku](https://dashboard.heroku.com/). I deployed the site using the following steps:
 1. Create and account with or Log into Heroku.
 2. Click New > Create new app, and select the correct region for this to be hosted > Create App.
