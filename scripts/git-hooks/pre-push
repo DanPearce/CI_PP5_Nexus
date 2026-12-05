@@ -1,0 +1,209 @@
+#!/usr/bin/env sh
+# gitleaks-pre-push-managed
+#
+# Pre-push hook: scan exactly the commits being pushed with gitleaks (fail closed).
+# Installed by scripts/git-hooks/install.sh — keep in sync when editing.
+
+set -eu
+
+resolve_toplevel() {
+	_root=""
+	if _root="$(git rev-parse --show-toplevel 2>/dev/null)" && git -C "$_root" rev-parse HEAD >/dev/null 2>&1; then
+		printf '%s' "$_root"
+		return 0
+	fi
+	_hook_dir="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+	case "$_hook_dir" in
+	*/.git/hooks)
+		printf '%s' "${_hook_dir%/.git/hooks}"
+		return 0
+		;;
+	esac
+	return 1
+}
+
+if ! ROOT_DIR="$(resolve_toplevel)"; then
+	printf 'gitleaks pre-push: not inside a git repository.\n' >&2
+	exit 1
+fi
+cd "$ROOT_DIR" || exit 1
+
+ZERO_OID='0000000000000000000000000000000000000000'
+
+find_gitleaks() {
+	if command -v gitleaks >/dev/null 2>&1; then
+		command -v gitleaks
+		return 0
+	fi
+	# When set (tests / minimal PATH), do not probe Homebrew install locations.
+	if [ -n "${GITLEAKS_PRE_PUSH_ONLY_PATH:-}" ]; then
+		return 1
+	fi
+	if [ -x /opt/homebrew/bin/gitleaks ]; then
+		echo /opt/homebrew/bin/gitleaks
+		return 0
+	fi
+	if [ -x /usr/local/bin/gitleaks ]; then
+		echo /usr/local/bin/gitleaks
+		return 0
+	fi
+	return 1
+}
+
+repo_root() {
+	git rev-parse --show-toplevel 2>/dev/null
+}
+
+peel_commit() {
+	# Print a commit oid for tags or commits; empty on failure.
+	git rev-parse --verify "${1}^{commit}" 2>/dev/null || git rev-parse --verify "$1" 2>/dev/null || true
+}
+
+commit_count_for_opts() {
+	# Args: log_opts string for git rev-list (e.g. "A..B" or "C --not --remotes=origin").
+	_opts="$1"
+	# shellcheck disable=SC2086
+	git rev-list --count $_opts 2>/dev/null
+}
+
+content_commit_count_for_opts() {
+	# gitleaks does not count empty commits; match its scanned count against commits with file changes.
+	_opts="$1"
+	_list="$(mktemp "${TMPDIR:-/tmp}/gitleaks-revlist.XXXXXX")"
+	_count=0
+	# shellcheck disable=SC2086
+	if ! git rev-list $_opts >"$_list" 2>/dev/null; then
+		rm -f "$_list"
+		return 1
+	fi
+	while read -r _c; do
+		[ -z "$_c" ] && continue
+		_names=""
+		if ! _names="$(git diff-tree --no-commit-id --name-only -r "$_c" 2>/dev/null)"; then
+			rm -f "$_list"
+			return 1
+		fi
+		if printf '%s\n' "$_names" | grep -q .; then
+			_count=$((_count + 1))
+		fi
+	done <"$_list"
+	rm -f "$_list"
+	echo "$_count"
+}
+
+parse_commits_scanned() {
+	# Reads log file path in $1; prints integer count or empty.
+	sed -n 's/.*[0-9:AMP ]*INF \([0-9][0-9]*\) commits scanned\..*/\1/p' "$1" | tail -1
+}
+
+log_has_error_level() {
+	grep -E '(^|[^A-Za-z])(ERR|FATAL)[[:space:]]' "$1" >/dev/null 2>&1
+}
+
+compute_log_opts() {
+	# Args: remote_name local_sha remote_sha
+	_remote="$1"
+	_local="$2"
+	_remote_sha="$3"
+	_local_peeled="$(peel_commit "$_local")"
+	if [ -z "$_local_peeled" ]; then
+		return 1
+	fi
+	if [ "$_remote_sha" = "$ZERO_OID" ]; then
+		echo "${_local_peeled} --not --remotes=${_remote}"
+		return 0
+	fi
+	if ! git cat-file -e "${_remote_sha}^{commit}" 2>/dev/null; then
+		echo "${_local_peeled} --not --remotes=${_remote}"
+		return 0
+	fi
+	if git merge-base --is-ancestor "$_remote_sha" "$_local_peeled" 2>/dev/null; then
+		echo "${_remote_sha}..${_local_peeled}"
+		return 0
+	fi
+	echo "${_local_peeled} --not --remotes=${_remote}"
+}
+
+scan_range() {
+	_ref_label="$1"
+	log_opts="$2"
+	expected="$(content_commit_count_for_opts "$log_opts")" || {
+		printf 'gitleaks pre-push: could not enumerate commits for %s (range: %s).\n' "$_ref_label" "$log_opts" >&2
+		return 1
+	}
+	if [ "${expected:-0}" -eq 0 ] 2>/dev/null; then
+		return 0
+	fi
+
+	gitleaks_cmd="$(find_gitleaks)" || {
+		printf 'gitleaks pre-push: gitleaks not found (install with Homebrew or add to PATH).\n' >&2
+		return 1
+	}
+
+	root="$(repo_root)" || {
+		printf 'gitleaks pre-push: not inside a git repository.\n' >&2
+		return 1
+	}
+
+	tmp="$(mktemp "${TMPDIR:-/tmp}/gitleaks-pre-push.XXXXXX")"
+	gitleaks_status=0
+	# shellcheck disable=SC2086
+	"$gitleaks_cmd" git --redact --verbose --log-opts="$log_opts" "$root" >"$tmp" 2>&1 || gitleaks_status=$?
+
+	leak_found=0
+	if grep -qE 'WRN leaks found:' "$tmp" 2>/dev/null; then
+		leak_found=1
+	fi
+
+	if log_has_error_level "$tmp"; then
+		printf 'gitleaks pre-push: scanner logged ERR/FATAL for %s — push blocked.\n' "$_ref_label" >&2
+		grep -E 'INF |WRN |ERR |FATAL |gitleaks' "$tmp" >&2 || true
+		rm -f "$tmp"
+		return 1
+	fi
+
+	scanned="$(parse_commits_scanned "$tmp")"
+	if [ -z "$scanned" ] || [ "$scanned" -lt "$expected" ] 2>/dev/null; then
+		printf 'gitleaks pre-push: commit scan mismatch for %s (expected %s, gitleaks reported %s).\n' \
+			"$_ref_label" "$expected" "${scanned:-0}" >&2
+		grep -E 'INF |WRN |ERR |FATAL |gitleaks' "$tmp" >&2 || true
+		rm -f "$tmp"
+		return 1
+	fi
+
+	if [ "$leak_found" -eq 1 ] || [ "$gitleaks_status" -ne 0 ]; then
+		printf 'gitleaks pre-push: blocked push for %s — secret finding (redacted). Re-run: gitleaks git --redact --verbose --log-opts=\"%s\" .\n' \
+			"$_ref_label" "$log_opts" >&2
+		grep -E 'INF |WRN |ERR |FATAL |gitleaks' "$tmp" >&2 || true
+		rm -f "$tmp"
+		return 1
+	fi
+
+	rm -f "$tmp"
+	return 0
+}
+
+remote_name="${1:-}"
+if [ -z "$remote_name" ]; then
+	printf 'gitleaks pre-push: missing remote name.\n' >&2
+	exit 1
+fi
+
+if ! find_gitleaks >/dev/null 2>&1; then
+	printf 'gitleaks pre-push: gitleaks not found (install with Homebrew or add to PATH).\n' >&2
+	exit 1
+fi
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+	[ -z "${local_ref:-}" ] && continue
+	if [ "$local_sha" = "$ZERO_OID" ] || [ -z "$local_sha" ]; then
+		continue
+	fi
+	opts="$(compute_log_opts "$remote_name" "$local_sha" "$remote_sha")" || {
+		printf 'gitleaks pre-push: could not resolve commits for %s.\n' "$local_ref" >&2
+		exit 1
+	}
+	scan_range "$local_ref" "$opts" || exit 1
+done
+
+exit 0
