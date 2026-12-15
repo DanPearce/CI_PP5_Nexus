@@ -12,7 +12,7 @@ resolve_toplevel() {
 		printf '%s' "$_root"
 		return 0
 	fi
-	_hook_dir="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+	_hook_dir="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
 	case "$_hook_dir" in
 	*/.git/hooks)
 		printf '%s' "${_hook_dir%/.git/hooks}"
@@ -59,35 +59,54 @@ peel_commit() {
 	git rev-parse --verify "${1}^{commit}" 2>/dev/null || git rev-parse --verify "$1" 2>/dev/null || true
 }
 
-commit_count_for_opts() {
-	# Args: log_opts string for git rev-list (e.g. "A..B" or "C --not --remotes=origin").
-	_opts="$1"
-	# shellcheck disable=SC2086
-	git rev-list --count $_opts 2>/dev/null
+# Return 0 when numstat file $1 has a change gitleaks will scan.
+# Binary files are a single "-<TAB>-<TAB><path>" line. An empty file is not scannable
+# (empty commits, deletion-only commits, and merges, which diff-tree does not patch).
+numstat_has_scannable_change() {
+	_file="$1"
+	_tab=$(printf '\t')
+	_line=''
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		[ -z "$_line" ] && continue
+		_added=${_line%%"$_tab"*}
+		_rest=${_line#*"$_tab"}
+		_removed=${_rest%%"$_tab"*}
+		if [ "$_added" != "-" ] || [ "$_removed" != "-" ]; then
+			return 0
+		fi
+	done <"$_file"
+	return 1
 }
 
 content_commit_count_for_opts() {
-	# gitleaks does not count empty commits; match its scanned count against commits with file changes.
+	# Match gitleaks' "commits scanned" count. It skips empty commits, merges
+	# (git log -p emits no patch), deletion-only commits, and commits whose
+	# changes are entirely binary. diff-tree --numstat (not git show) keeps
+	# merges uncounted: git show --cc lists merge paths gitleaks never scans.
 	_opts="$1"
 	_list="$(mktemp "${TMPDIR:-/tmp}/gitleaks-revlist.XXXXXX")"
+	_numstat="$(mktemp "${TMPDIR:-/tmp}/gitleaks-numstat.XXXXXX")"
 	_count=0
+	_failed=0
 	# shellcheck disable=SC2086
 	if ! git rev-list $_opts >"$_list" 2>/dev/null; then
-		rm -f "$_list"
+		rm -f "$_list" "$_numstat"
 		return 1
 	fi
 	while read -r _c; do
 		[ -z "$_c" ] && continue
-		_names=""
-		if ! _names="$(git diff-tree --no-commit-id --name-only -r "$_c" 2>/dev/null)"; then
-			rm -f "$_list"
-			return 1
+		if ! git diff-tree --numstat --no-commit-id --diff-filter=d -r "$_c" >"$_numstat" 2>/dev/null; then
+			_failed=1
+			break
 		fi
-		if printf '%s\n' "$_names" | grep -q .; then
+		if numstat_has_scannable_change "$_numstat"; then
 			_count=$((_count + 1))
 		fi
 	done <"$_list"
-	rm -f "$_list"
+	rm -f "$_list" "$_numstat"
+	if [ "$_failed" -ne 0 ]; then
+		return 1
+	fi
 	echo "$_count"
 }
 
@@ -148,7 +167,7 @@ scan_range() {
 	tmp="$(mktemp "${TMPDIR:-/tmp}/gitleaks-pre-push.XXXXXX")"
 	gitleaks_status=0
 	# shellcheck disable=SC2086
-	"$gitleaks_cmd" git --redact --verbose --log-opts="$log_opts" "$root" >"$tmp" 2>&1 || gitleaks_status=$?
+	"$gitleaks_cmd" git --no-color --redact --verbose --log-opts="$log_opts" "$root" >"$tmp" 2>&1 || gitleaks_status=$?
 
 	leak_found=0
 	if grep -qE 'WRN leaks found:' "$tmp" 2>/dev/null; then
@@ -194,7 +213,7 @@ if ! find_gitleaks >/dev/null 2>&1; then
 	exit 1
 fi
 
-while read -r local_ref local_sha remote_ref remote_sha; do
+while read -r local_ref local_sha _remote_ref remote_sha; do
 	[ -z "${local_ref:-}" ] && continue
 	if [ "$local_sha" = "$ZERO_OID" ] || [ -z "$local_sha" ]; then
 		continue

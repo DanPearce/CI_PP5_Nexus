@@ -109,6 +109,8 @@ is_managed() {
 
 write_wrapper() {
 	tmp="$(mktemp)"
+	# Literal script text for the installed wrapper; nothing here should expand.
+	# shellcheck disable=SC2016
 	{
 		echo '#!/usr/bin/env sh'
 		echo "# $MANAGED_MARKER"
