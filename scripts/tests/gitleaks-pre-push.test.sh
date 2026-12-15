@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Integration tests for scripts/git-hooks/pre-push + install.sh (throwaway repos only).
+# shellcheck disable=SC2030,SC2031  # PATH is exported inside a command subshell on purpose
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -33,6 +34,29 @@ assert_exit() {
 	got=$?
 	set -e
 	if [ "$got" -eq "$want" ]; then pass "$name"; else fail "$name (wanted exit $want, got $got)"; fi
+}
+
+assert_secret_block() {
+	local name out got
+	name=$1
+	shift
+	set +e
+	out=$("$@" 2>&1)
+	got=$?
+	set -e
+	if [ "$got" -ne 1 ]; then
+		fail "$name (wanted exit 1, got $got)"
+		return
+	fi
+	if grep -q 'commit scan mismatch' <<<"$out"; then
+		fail "$name (commit scan mismatch)"
+		return
+	fi
+	if grep -q 'blocked push' <<<"$out"; then
+		pass "$name"
+	else
+		fail "$name (expected a secret finding)"
+	fi
 }
 
 run_push() {
@@ -113,6 +137,66 @@ git -C "$SPACE_WORK" commit -qam two
 H2=$(git -C "$SPACE_WORK" rev-parse HEAD)
 assert_exit "clean push allowed" 0 run_push origin "refs/heads/main $H2 refs/heads/main $H1"
 
+log "deletion-only commit (gitleaks scans nothing for it)"
+git -C "$SPACE_WORK" checkout -q main
+echo keep >"$SPACE_WORK/keep"
+git -C "$SPACE_WORK" add keep
+git -C "$SPACE_WORK" commit -qm add-keep
+HK=$(git -C "$SPACE_WORK" rev-parse HEAD)
+git -C "$SPACE_WORK" rm -q keep
+git -C "$SPACE_WORK" commit -qm remove-keep
+HD=$(git -C "$SPACE_WORK" rev-parse HEAD)
+assert_exit "deletion-only commit push allowed" 0 run_push origin "refs/heads/main $HD refs/heads/main $HK"
+
+log "binary-only commit (gitleaks scans nothing for it)"
+git -C "$SPACE_WORK" checkout -q main
+HP_BASE=$(git -C "$SPACE_WORK" rev-parse HEAD)
+git -C "$SPACE_WORK" checkout -qb binonly
+printf '\211PNG\r\n\032\n\0\0\0\rIHDR' >"$SPACE_WORK/pic.png"
+git -C "$SPACE_WORK" add pic.png
+git -C "$SPACE_WORK" commit -qm png-only
+HP=$(git -C "$SPACE_WORK" rev-parse HEAD)
+assert_exit "binary-only commit push allowed" 0 run_push origin "refs/heads/binonly $HP refs/heads/binonly $HP_BASE"
+git -C "$SPACE_WORK" checkout -q main
+
+log "mixed binary and text is still scanned"
+git -C "$SPACE_WORK" checkout -q main
+HMIX_BASE=$(git -C "$SPACE_WORK" rev-parse HEAD)
+git -C "$SPACE_WORK" checkout -qb mixedsec
+printf '\211PNG\r\n\032\n\0\0\0\rIHDR' >"$SPACE_WORK/other.png"
+MIX_TOK="ghp_$(openssl rand -hex 20)"
+printf '%s\n' "$MIX_TOK" >"$SPACE_WORK/note.txt"
+git -C "$SPACE_WORK" add other.png note.txt
+git -C "$SPACE_WORK" commit -qm mixed-secret
+HMIX=$(git -C "$SPACE_WORK" rev-parse HEAD)
+assert_secret_block "mixed binary and text secret blocked" run_push origin "refs/heads/mixedsec $HMIX refs/heads/mixedsec $HMIX_BASE"
+unset MIX_TOK
+git -C "$SPACE_WORK" checkout -q main
+
+log "empty commit (still not counted)"
+git -C "$SPACE_WORK" checkout -qb emptybr
+git -C "$SPACE_WORK" commit -q --allow-empty -m empty
+HE=$(git -C "$SPACE_WORK" rev-parse HEAD)
+HE_BASE=$(git -C "$SPACE_WORK" rev-parse HEAD^)
+assert_exit "empty commit push allowed" 0 run_push origin "refs/heads/emptybr $HE refs/heads/emptybr $HE_BASE"
+git -C "$SPACE_WORK" checkout -q main
+
+log "merge commit (still not counted)"
+git -C "$SPACE_WORK" checkout -qb mergebase
+echo merge-base >"$SPACE_WORK/merge-base.txt"
+git -C "$SPACE_WORK" add merge-base.txt
+git -C "$SPACE_WORK" commit -qm merge-base
+MB=$(git -C "$SPACE_WORK" rev-parse HEAD)
+git -C "$SPACE_WORK" checkout -qb mergeside
+echo merge-side >"$SPACE_WORK/merge-side.txt"
+git -C "$SPACE_WORK" add merge-side.txt
+git -C "$SPACE_WORK" commit -qm merge-side
+git -C "$SPACE_WORK" checkout -q mergebase
+git -C "$SPACE_WORK" merge -q --no-ff mergeside -m merge
+MM=$(git -C "$SPACE_WORK" rev-parse HEAD)
+assert_exit "merge commit push allowed" 0 run_push origin "refs/heads/mergebase $MM refs/heads/mergebase $MB"
+git -C "$SPACE_WORK" checkout -q main
+
 log "gitleaks missing blocked"
 assert_exit "missing gitleaks" 1 env GITLEAKS_PRE_PUSH_ONLY_PATH=1 PATH=/usr/bin:/bin:/sbin "$HOOK_SRC" origin <<<"refs/heads/main $H2 refs/heads/main $H1"
 
@@ -182,7 +266,7 @@ printf '%s\n' "$TOK" >"$SPACE_WORK/tok.txt"
 git -C "$SPACE_WORK" add tok.txt
 git -C "$SPACE_WORK" commit -qm leak
 HL=$(git -C "$SPACE_WORK" rev-parse HEAD)
-assert_exit "secret push blocked" 1 run_push origin "refs/heads/leak $HL refs/heads/leak $ZERO_OID"
+assert_secret_block "secret push blocked" run_push origin "refs/heads/leak $HL refs/heads/leak $ZERO_OID"
 
 log "existing hook chained"
 hooks="$(git -C "$SPACE_WORK" rev-parse --git-path hooks)"
@@ -197,7 +281,7 @@ log "install twice idempotent"
 install_hook >/dev/null 2>&1
 install_hook >/dev/null 2>&1
 managed=$(grep -c 'gitleaks-pre-push-managed' "$hooks/pre-push" || true)
-body_count=$(ls "$hooks"/gitleaks-pre-push-body.sh 2>/dev/null | wc -l | tr -d ' ')
+if [ -f "$hooks/gitleaks-pre-push-body.sh" ]; then body_count=1; else body_count=0; fi
 if [ "$managed" -ge 1 ] && [ "$body_count" -eq 1 ]; then pass "idempotent install"; else fail "idempotent install"; fi
 
 log "core.hooksPath (Cursor dispatcher layout)"
